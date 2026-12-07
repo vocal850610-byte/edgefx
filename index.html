@@ -567,7 +567,7 @@ body.simple .moreAdv{display:inline-flex; align-items:center; gap:4px;}
 
 <!-- ============================ 頂部工具列 ============================ -->
 <div id="tabBar">
-  <div class="brand"><span class="logo"><svg class="i sm" style="stroke:#fff"><use href="#i-spark"/></svg></span>EdgeFX Studio<span class="ver" id="buildStamp" data-tip="建置時間 11/12 15:48｜若這個時間不是最新的，請按 Ctrl+Shift+R 重新載入">v3</span></div>
+  <div class="brand"><span class="logo"><svg class="i sm" style="stroke:#fff"><use href="#i-spark"/></svg></span>EdgeFX Studio<span class="ver" id="buildStamp" data-tip="建置時間 12/07 14:31｜若這個時間不是最新的，請按 Ctrl+Shift+R 重新載入">v3</span></div>
   <div class="tabs">
     <button class="tab on" data-mode="edge" data-tour="tabs"><svg class="i sm"><use href="#i-sun"/></svg>邊光 EdgeFX</button>
     <button class="tab" data-mode="trail"><svg class="i sm"><use href="#i-path"/></svg>拖尾 TrailFX</button>
@@ -8176,30 +8176,57 @@ function sxPlace(box, W, H){
 }
 
 // ---- 這一層會不會隨時間變？直接比對像素，不靠猜 ----
-function sxIsStatic(L, T, scale){
-  // shader 每幀會加一點抖色去除色帶，所以要比「差多少」而不是「一不一樣」
-  const S = 64;
-  const grab = t => {
-    const c = sxRenderLayer(L, t, scale);
-    const s = document.createElement('canvas'); s.width = S; s.height = S;
-    const x = s.getContext('2d'); x.drawImage(c, 0, 0, S, S);
-    return x.getImageData(0, 0, S, S).data;
-  };
-  // 反預乘會把近透明區的抖色放大，所以顏色差要用透明度加權，透明度本身則直接比
-  const diff = (p, q) => {
-    let sum = 0, n = 0;
-    for(let i = 0; i < p.length; i += 4){
-      const da = Math.abs(p[i + 3] - q[i + 3]);
-      const wgt = (p[i + 3] + q[i + 3]) / 510;
-      const dc = (Math.abs(p[i] - q[i]) + Math.abs(p[i + 1] - q[i + 1]) + Math.abs(p[i + 2] - q[i + 2])) / 3;
-      sum += da + wgt * dc;
-      n++;
-    }
-    return sum / n;
-  };
-  const a = grab(0), b = grab(T * 0.37), c = grab(T * 0.71);
-  const TOL = 2.0;                        // 抖色經過超取樣與縮圖平均後遠低於這個值
-  return diff(a, b) < TOL && diff(b, c) < TOL;
+// 2026-11-13 改寫。舊版把整張畫布縮成 64×64 再比「整張的平均差」，容差 2.0，
+// 結果小而亮的東西會被平均掉：光點繞行的那顆點只佔 2788/600000 px，實測差值
+// 只有 0.46，整組被判成靜態 → 匯出的 Spine 完全靜止。細層套呼吸也一樣會漏
+// （內緣亮邊亮度 1.15→0.45，舊算式只有 1.44）。
+// 現在改成：取樣解析度拉到 256、分母只算「有東西的像素」、時間取五點兩兩比最大值。
+const SX_SAMPLE_F = [0, 0.19, 0.37, 0.58, 0.79];   // 相對 loop 的取樣位置
+const SX_TOL = 3.0;                                 // 覆蓋區正規化後的容差，見下方實測
+const SX_MAXDIM = 256;                              // 取樣縮圖的長邊
+
+function sxShrink(cnv){
+  const k = Math.min(1, SX_MAXDIM / Math.max(cnv.width, cnv.height));
+  const w = Math.max(1, Math.round(cnv.width * k)), h = Math.max(1, Math.round(cnv.height * k));
+  const s = document.createElement('canvas'); s.width = w; s.height = h;
+  const x = s.getContext('2d'); x.drawImage(cnv, 0, 0, w, h);
+  return x.getImageData(0, 0, w, h).data;
+}
+// 反預乘會把近透明區的抖色放大，所以顏色差要用透明度加權，透明度本身則直接比；
+// 分母用「兩張裡任一張有東西」的像素數，不然一層佔畫面越小就越容易被判成靜態
+function sxDiff(p, q){
+  let sum = 0, cov = 0;
+  for(let i = 0; i < p.length; i += 4){
+    const pa = p[i + 3], qa = q[i + 3];
+    if(pa > 8 || qa > 8) cov++;
+    const da = Math.abs(pa - qa);
+    const wgt = (pa + qa) / 510;
+    const dc = (Math.abs(p[i] - q[i]) + Math.abs(p[i + 1] - q[i + 1]) + Math.abs(p[i + 2] - q[i + 2])) / 3;
+    sum += da + wgt * dc;
+  }
+  return cov ? sum / cov : 0;
+}
+// 回傳 {static, shots:[{t,cnv}]}；shots 給靜態分支挑一張真的有東西的圖用
+function sxProbe(L, T, scale){
+  const shots = SX_SAMPLE_F.map(f => ({ t: f * T, cnv: sxRenderLayer(L, f * T, scale) }));
+  const px = shots.map(s => sxShrink(s.cnv));
+  let worst = 0;
+  for(let i = 1; i < px.length; i++) worst = Math.max(worst, sxDiff(px[0], px[i]));
+  return { static: worst < SX_TOL, worst: +worst.toFixed(3), shots };
+}
+function sxIsStatic(L, T, scale){ return sxProbe(L, T, scale).static; }
+
+// 這一層的動態是不是「星塵骨骼」那條路徑表現得出來的？
+// 骨骼那條只還原星塵自己的閃爍公式，呼吸、繞行遮罩、逐層時間窗都不在裡面，
+// 硬走的話匯出的結果會跟工具裡看到的不一樣，所以這些情況一律退回逐幀。
+function sxSparkPlain(L){
+  if(+L.brRate || +L.hueSpin) return false;                       // 呼吸光（節奏）
+  if(L.segOn) return false;                                       // 沿框遮罩（繞行／生長）
+  if(L.tStart != null && +L.tStart !== 0) return false;           // 逐圖層時間軸
+  if(L.tLen != null && +L.tLen !== 1) return false;
+  if(L.tSpeed != null && +L.tSpeed !== 1) return false;
+  if(+L.tFadeIn || +L.tFadeOut) return false;
+  return true;
 }
 
 // ---- 星塵：兩張貼圖 + 每顆一根骨 ----
@@ -8267,7 +8294,7 @@ async function sxBuild(onProgress){
   const atts = {};
   const animBones = {}, animSlots = {};
   const files = [];
-  const report = { static: 0, bones: 0, sequence: 0, images: 0, frames: 0 };
+  const report = { static: 0, bones: 0, sequence: 0, images: 0, frames: 0, sparkSeq: 0 };
 
   const layers = state.layers.filter(L => L.type === 'fg' ? (state.includeFg && img) : L.visible);
   let li = 0;
@@ -8293,7 +8320,7 @@ async function sxBuild(onProgress){
     }
 
     // 星塵 → 骨架動畫
-    if(L.type === 'spark' && !L.particleSrc){
+    if(L.type === 'spark' && !L.particleSrc && sxSparkPlain(L)){
       const parts = genSparks(L);
       const tick = Math.max(L.flicker, 0.01) * 4;
       const nTick = Math.max(1, Math.round(T * tick));
@@ -8337,9 +8364,12 @@ async function sxBuild(onProgress){
     }
 
     // 其他：先看是不是靜態
-    if(sxIsStatic(L, T, scale)){
-      const c = sxRenderLayer(L, 0, scale);
-      const box = sxBBox(c);
+    const probe = sxProbe(L, T, scale);
+    if(probe.static){
+      // 取樣點裡挑第一張真的有東西的：萬一誤判（或這層的時間窗很短），
+      // 至少不會輸出一張全透明、或整層被 continue 掉
+      let c = null, box = null;
+      for(const s of probe.shots){ const b = sxBBox(s.cnv); if(b){ c = s.cnv; box = b; break; } }
       if(!box) continue;
       const cc = sxCrop(c, box), p = sxPlace(box, W, H);
       files.push({ name: 'images/' + slotName + '.png', data: await canvasToU8(cc) });
@@ -8376,6 +8406,7 @@ async function sxBuild(onProgress){
     slots.push({ name: slotName, bone: 'root', attachment: keys[0].name, blend: 'additive' });
     animSlots[slotName] = { attachment: keys };
     report.sequence++;
+    if(L.type === 'spark' && !L.particleSrc) report.sparkSeq++;   // 套了呼吸／繞行／時間窗，骨骼那條表現不出來
   }
 
   const json = {
@@ -8412,6 +8443,7 @@ async function sxExport(){
     if(report.static) lines.push('靜態層 ' + report.static + ' 個（各 1 張圖，沒有關鍵影格）');
     if(report.bones) lines.push('骨骼粒子 ' + report.bones + ' 根（共用 2 張小貼圖）');
     if(report.sequence) lines.push('逐幀層 ' + report.sequence + ' 個，共 ' + report.frames + ' 張');
+    if(report.sparkSeq) lines.push('其中 ' + report.sparkSeq + ' 個星塵層套了呼吸／繞行／時間窗，改走逐幀才不會跟工具不一致');
     toast('Spine 骨架動畫已匯出<br>' + lines.join('<br>') + '<br>總圖檔 ' + report.images + ' 張', 'ok', 8000);
   } catch(e){
     toast('匯出失敗：' + e.message, 'err', 6000);
@@ -8432,7 +8464,7 @@ cloneRebuildUI();
 syncSliderFills();
 histPush('edge',edgeSnap()); histPush('trail',trailSnap());
 UI.flags.eEdit=false; UI.flags.tEdit=false;
-if(!localStorage.getItem('edgefx_v3_tour') && !/notour/.test(location.search)) setTimeout(tourStart,600);
+if(!localStorage.getItem('edgefx_v3_tour') && !/notour|embed=vfx/.test(location.search)) setTimeout(tourStart,600);
 // 開發／測試用網址參數：?sample ?tab=trail ?simple ?export
 (function(qs){
   if(/tab=trail/.test(qs)) setTimeout(()=>setTab('trail'),50);
@@ -12037,6 +12069,201 @@ uiFrame = function(){ _uiFrame_noBgUnder(); bgUnderSync(); };
     row.style.cssText = 'padding:10px 18px;border-top:1px solid var(--line)';
     row.innerHTML = '<b>Ctrl+K</b>　搜尋功能：打幾個字就跳到那個設定（參數、開關、按鈕、圖層參數、風格庫配方都找得到）';
     host.appendChild(row);
+  }
+})();
+
+// ============================================================
+//  嵌入模式：給 VFX Web Tool 用 iframe 嵌入（網址加 ?embed=vfx）
+//  介面規格第 1 版：postMessage，訊息皆為 {type, v:1, ...}
+//    EdgeFX → 上層：edgefx:ready / edgefx:result / edgefx:cancel / edgefx:error
+//    上層 → EdgeFX：vfx:load { mode, image, name, recipe }
+//  沒有 ?embed=vfx 或沒被嵌在 iframe 裡時，這一段完全不做事。
+// ============================================================
+(function(){
+  let EMBED = false;
+  try{ EMBED = new URLSearchParams(location.search).get('embed') === 'vfx' && window.parent !== window; }catch(e){}
+  if(!EMBED) return;
+  try{
+    const V = 1;
+    const stampTip = ($('buildStamp') && $('buildStamp').dataset.tip) || '';
+    const APP_VERSION = 'v3 ' + ((stampTip.match(/\d\d\/\d\d \d\d:\d\d/) || [''])[0]);
+    // 只接受這些上層網址（正式站、它的預覽部署、本機開發）
+    const ALLOW = [
+      /^https:\/\/vfx-web-tool\.pages\.dev$/,
+      /^https:\/\/[a-z0-9-]+\.vfx-web-tool\.pages\.dev$/,
+      /^http:\/\/(localhost|127\.0\.0\.1):8770$/
+    ];
+    const allowed = o => typeof o === 'string' && ALLOW.some(r => r.test(o));
+    // 上層 origin：優先用瀏覽器給的 ancestorOrigins／referrer，這樣還沒收過 vfx:load 也能送回
+    let host = null;
+    try{ const a = location.ancestorOrigins && location.ancestorOrigins[0]; if(allowed(a)) host = a; }catch(e){}
+    if(!host){ try{ const r = document.referrer && new URL(document.referrer).origin; if(allowed(r)) host = r; }catch(e){} }
+
+    const post = msg => {
+      if(!host){ toast('無法確認上層頁面的網址，送不回 VFX Web Tool', 'warn', 4200); return false; }
+      window.parent.postMessage(Object.assign({ v:V }, msg), host);
+      return true;
+    };
+    const postError = err => { try{ post({ type:'edgefx:error', message:String(err && err.message || err) }); }catch(e){} };
+
+    // ---------- 配方：沿用引擎自己的存檔格式，拿掉背景圖與物件圖（圖另外傳） ----------
+    function buildRecipe(){
+      const mode = activeTab === 'trail' ? 'trail' : 'edge';
+      const r = { kind:'edgefx-recipe', v:1, app:APP_VERSION, mode };
+      if(mode === 'edge'){
+        saveState();
+        const s = JSON.parse(localStorage.getItem('edgefx_state_v3') || '{}');
+        if(s.bg) s.bg = { ...s.bg, src:null };
+        r.edge = { state:s,
+          seqFrames: Math.round(+$('seqFrames').value) || 30, seqFps: Math.round(+$('seqFps').value) || 30,
+          exportScale: state.exportScale, includeFg: state.includeFg };
+      } else {
+        trSaveState();
+        const s = JSON.parse(localStorage.getItem('trailfx_state_v3') || '{}');
+        delete s.bgSrc; delete s.imgSrc;
+        r.trail = { state:s };
+      }
+      return r;
+    }
+    function applyRecipe(r){
+      if(!r || r.kind !== 'edgefx-recipe') throw new Error('不是 EdgeFX 的配方');
+      if(r.edge && r.edge.state){
+        const e = r.edge;
+        const cur = JSON.parse(localStorage.getItem('edgefx_state_v3') || '{}');
+        const s = { ...e.state, bg: cur.bg || e.state.bg };          // 背景圖保留 iframe 這邊現有的
+        localStorage.setItem('edgefx_state_v3', JSON.stringify(s));
+        UI.restoring = true;
+        try{ restoreState(); }finally{ UI.restoring = false; }
+        if(e.seqFrames) $('seqFrames').value = e.seqFrames;
+        if(e.seqFps) $('seqFps').value = e.seqFps;
+        if(e.exportScale){ state.exportScale = e.exportScale; $('exportScale').value = String(e.exportScale); }
+        if(typeof e.includeFg === 'boolean'){ state.includeFg = e.includeFg; $('includeFg').checked = e.includeFg; }
+        boltCache.clear(); rebuildFrameUI(); rebuildLayerUI(); onCanvasChanged(); saveState();
+        try{ histPush('edge', edgeSnap()); }catch(err){}
+      }
+      if(r.trail && r.trail.state){
+        const cur = JSON.parse(localStorage.getItem('trailfx_state_v3') || '{}');
+        const s = { ...r.trail.state, bgSrc: cur.bgSrc || null, imgSrc: cur.imgSrc || null, imgName: cur.imgName || r.trail.state.imgName };
+        localStorage.setItem('trailfx_state_v3', JSON.stringify(s));
+        UI.restoring = true;
+        try{
+          trRestoreState();
+          $('trW').value = TR.W; $('trH').value = TR.H;             // restore 不會同步輸入框，trResizeCanvas 讀的是輸入框
+          trResizeCanvas(); trRebuildAllPaths(); trSyncUI(); trRebuildLayerUI();
+          try{ trPathsRebuildUI(); }catch(err){}
+        }finally{ UI.restoring = false; }
+        trSaveState();
+        try{ histPush('trail', trailSnap()); }catch(err){}
+      }
+    }
+
+    // ---------- 載入上層送來的素材 ----------
+    const asFile = (blob, name) => blob instanceof File ? blob
+      : new File([blob], name || 'image.png', { type: blob.type || 'image/png' });
+    async function handleLoad(m){
+      const mode = m.mode === 'trail' ? 'trail' : 'edge';
+      setTab(mode);
+      if(m.recipe) applyRecipe(JSON.parse(await m.recipe.text()));
+      if(m.image){
+        const f = asFile(m.image, m.name);
+        if(mode === 'edge') loadFile(f); else trLoadImgFile(f);
+      }
+      toast('已從 VFX Web Tool 載入' + (m.name ? '「' + m.name + '」' : '素材'), 'ok', 2600);
+    }
+    window.addEventListener('message', async e => {
+      if(e.source !== window.parent) return;
+      if(!allowed(e.origin)) return;
+      if(host && e.origin !== host) return;
+      const m = e.data || {};
+      if(m.type !== 'vfx:load') return;
+      host = e.origin;
+      try{ await handleLoad(m); }catch(err){ console.error('[embed]', err); postError(err); toast('載入失敗：' + (err.message || err), 'warn', 4200); }
+    });
+
+    // ---------- 送回：攔下序列幀 ZIP，不下載，改送給上層 ----------
+    let capture = null, lastSeq = null;
+    const _dlEmbed = download;
+    download = function(blob, name){
+      if(capture && /_seq\.zip$/.test(name || '')){ const c = capture; capture = null; c(blob, name); return; }
+      return _dlEmbed(blob, name);
+    };
+    const _spineJsonEmbed = spineJson;
+    spineJson = function(base, frameNames, W, H, fps){
+      lastSeq = { frames: frameNames.length, width: W, height: H, fps };
+      return _spineJsonEmbed(base, frameNames, W, H, fps);
+    };
+    let sending = false;
+    async function sendBack(){
+      if(sending) return;
+      if(!host){ toast('無法確認上層頁面的網址，送不回 VFX Web Tool', 'warn', 4200); return; }
+      const edge = activeTab !== 'trail';
+      if(edge && !(img || state.maskMode !== 'alpha')){ toast('先載入一張去背 PNG，或把「光貼著什麼走」改成幾何框', 'warn'); return; }
+      if(!edge){ trStashCur(); if(!TR.paths.some(p => p.visible && p._path && p.layers.length)){ toast('還沒有路徑：先在畫布上畫一條，或套用內建路徑', 'warn'); return; } }
+      const btn = $(edge ? 'exportSeqBtn' : 'trExportSeqBtn');
+      sending = true; setBusy(true);
+      try{
+        const recipeObj = buildRecipe();
+        const got = await new Promise((resolve, reject) => {
+          capture = (blob, name) => resolve({ blob, name });
+          lastSeq = null;
+          btn.click();
+          // 匯出結束（按鈕恢復可按）卻沒拿到 ZIP＝中途失敗
+          const iv = setInterval(() => {
+            if(!capture){ clearInterval(iv); return; }
+            if(!btn.disabled){ clearInterval(iv); capture = null; reject(new Error('序列幀匯出沒有完成')); }
+          }, 300);
+        });
+        const recipe = new Blob([JSON.stringify(recipeObj)], { type:'application/json' });
+        const info = lastSeq || {};
+        post({ type:'edgefx:result', zip: got.blob, recipe,
+          fps: info.fps, loop: true, width: info.width, height: info.height, frames: info.frames,
+          name: got.name });
+        toast('已送回 VFX Web Tool', 'ok', 3200);
+        closeModal('exportDlg'); closeModal('trExportDlg');
+      }catch(err){
+        console.error('[embed]', err); postError(err); toast('送回失敗：' + (err.message || err), 'warn', 4200);
+      }finally{ sending = false; setBusy(false); }
+    }
+    function cancel(){ post({ type:'edgefx:cancel' }); toast('已通知 VFX Web Tool 取消', 'info', 2600); }
+
+    // ---------- 介面：頂列與兩個匯出對話框各加「送回 VFX Web Tool」 ----------
+    const sendBtns = [];
+    function setBusy(on){ sendBtns.forEach(b => { b.disabled = on; }); }
+    function mkSend(cls){
+      const b = document.createElement('button');
+      b.className = cls; b.dataset.embed = 'send';
+      b.innerHTML = svgI('i-down', 'sm') + '送回 VFX Web Tool';
+      b.onclick = sendBack; sendBtns.push(b); return b;
+    }
+    const top = $('uiExport');
+    if(top){
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'tbtn'; cancelBtn.dataset.embed = 'cancel';
+      cancelBtn.textContent = '取消';
+      cancelBtn.dataset.tip = '不送回成品，通知 VFX Web Tool 取消';
+      cancelBtn.onclick = cancel;
+      const send = mkSend('tbtn primary');
+      send.dataset.tip = '把目前效果算成序列幀，連同配方送回 VFX Web Tool';
+      top.parentNode.insertBefore(cancelBtn, top);
+      top.parentNode.insertBefore(send, top);
+      top.classList.remove('primary');
+    }
+    ['eExportGo', 'tExportGo'].forEach(id => {
+      const go = $(id); if(!go) return;
+      go.parentNode.insertBefore(mkSend('btn primary'), go);
+      go.classList.remove('primary');
+    });
+    const brand = document.querySelector('.brand');
+    if(brand){
+      const tag = document.createElement('span');
+      tag.className = 'badge'; tag.style.marginLeft = '8px';
+      tag.textContent = '嵌入 VFX Web Tool';
+      brand.appendChild(tag);
+    }
+
+    window.parent.postMessage({ type:'edgefx:ready', v:V, version:APP_VERSION }, '*');
+  }catch(err){
+    console.error('[embed] 嵌入模式初始化失敗', err);
   }
 })();
 </script>
